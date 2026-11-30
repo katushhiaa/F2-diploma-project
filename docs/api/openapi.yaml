@@ -1,0 +1,682 @@
+openapi: 3.1.0
+
+info:
+  title: Social Reading Platform — REST API
+  version: 1.0.0
+  description: |
+    Контракт взаємодії SPA (Vue.js 3) → API Application (Node.js/Express).
+    Реалізує критичні бізнес-сценарії: автентифікація, створення OCR-завдання,
+    рейтинг популярних цитат книги зі знеособленою агрегацією.
+  contact:
+    name: F2-diploma-project
+    url: <https://github.com/><your-org>/F2-diploma-project
+  license:
+    name: MIT
+
+servers:
+  - url: <https://api.social-reading.local>
+    description: Production (Docker Compose single-host)
+  - url: <http://localhost:3000>
+    description: Local development
+
+tags:
+  - name: auth
+    description: Автентифікація та сесії
+  - name: ocr
+    description: Асинхронне розпізнавання тексту
+  - name: quotes
+    description: Цитати та знеособлена агрегація
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: Вхід користувача
+      description: |
+        Видає Access Token (JWT RS256, TTL 15 хв) та встановлює Refresh Token
+        у cookie (httpOnly, Secure, SameSite=Strict). Для ролі admin вимагає TOTP.
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+            examples:
+              reader:
+                value:
+                  email: reader@example.com
+                  password: CorrectHorseBatteryStaple
+              admin:
+                value:
+                  email: admin@example.com
+                  password: CorrectHorseBatteryStaple
+                  totpCode: "123456"
+      responses:
+        "200":
+          description: Успішний вхід
+          headers:
+            Set-Cookie:
+              description: Refresh Token cookie
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Потрібен TOTP для ролі admin
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/v1/ocr-jobs:
+    post:
+      tags: [ocr]
+      summary: Створити OCR-завдання
+      description: |
+        Приймає зображення (JPEG/PNG/WebP, ≤5 МБ, ≤4000×4000 px).
+        Вимагає Idempotency-Key. Повертає 202 з jobId. Результат доступний
+        через GET /ocr-jobs/{id} або через WebSocket-канал користувача.
+      operationId: createOcrJob
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image, page, bookId]
+              properties:
+                image:
+                  type: string
+                  format: binary
+                  description: Зображення сторінки
+                page:
+                  type: integer
+                  minimum: 0
+                  description: Номер сторінки книги
+                bookId:
+                  type: string
+                  pattern: "^[a-f0-9]{24}$"
+                  description: ObjectId книги
+                crop:
+                  type: object
+                  description: Область інтересу (ROI) у пікселях
+                  properties:
+                    x: { type: integer, minimum: 0 }
+                    y: { type: integer, minimum: 0 }
+                    width: { type: integer, minimum: 1 }
+                    height: { type: integer, minimum: 1 }
+      responses:
+        "202":
+          description: Завдання прийнято
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OcrJobAccepted"
+        "200":
+          description: Ідемпотентний повтор із тим самим тілом
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OcrJobAccepted"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          description: Файл перевищує 5 МБ
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Idempotency-Key повторно використано з іншим тілом
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "503":
+          description: Redis Broker недоступний (fail-closed)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+
+  /api/v1/ocr-jobs/{jobId}:
+    get:
+      tags: [ocr]
+      summary: Отримати статус OCR-завдання
+      operationId: getOcrJob
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-f0-9]{24}$"
+      responses:
+        "200":
+          description: Статус завдання
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OcrJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Завдання належить іншому користувачу
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          description: Результат видалено (TTL 30 діб)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+
+  /api/v1/books/{bookId}/quotes/popular:
+    get:
+      tags: [quotes]
+      summary: Рейтинг популярних цитат книги
+      description: |
+        Повертає знеособлений рейтинг цитат (текст + лічильник без авторів).
+        Публікація кластера — лише за умови uniqueAuthors ≥ 5 (k-anonymity).
+        Якщо книга є в бібліотеці користувача і сторінка цитати > currentPage,
+        цитата повертається з masked=true без поля text (fail-closed).
+      operationId: getPopularQuotes
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - name: bookId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-f0-9]{24}$"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        "200":
+          description: Рейтинг цитат
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PopularQuotesPage"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+    /api/v1/library/{bookId}:
+    get:
+      tags: [library]
+      summary: Отримати запис бібліотеки
+      operationId: getLibraryRecord
+      parameters:
+        - name: bookId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{24}$'
+      responses:
+        '200':
+          description: Запис бібліотеки
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibraryRecord'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [library]
+      summary: Оновити прогрес читання
+      operationId: updateLibraryRecord
+      parameters:
+        - name: bookId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{24}$'
+        - name: If-Match
+          in: header
+          required: true
+          description: Optimistic lock версії
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LibraryRecordUpdate'
+      responses:
+        '200':
+          description: Оновлено
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibraryRecord'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412':
+          description: Optimistic lock conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Порушення інваріанту current_page ≤ page_count
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
+  /api/v1/rooms/{roomId}:
+    get:
+      tags: [rooms]
+      summary: Отримати кімнату
+      operationId: getRoom
+      parameters:
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{24}$'
+      responses:
+        '200':
+          description: Кімната
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Не учасник кімнати }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/rooms/{roomId}/members:
+    get:
+      tags: [rooms]
+      summary: Список учасників із прогресом
+      operationId: listRoomMembers
+      parameters:
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{24}$'
+      responses:
+        '200':
+          description: Учасники
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoomMember'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/rooms/{roomId}/members/me:
+    patch:
+      tags: [rooms]
+      summary: Оновити власний прогрес
+      operationId: updateMyRoomProgress
+      parameters:
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{24}$'
+        - name: If-Match
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPage]
+              additionalProperties: false
+              properties:
+                currentPage:
+                  type: integer
+                  minimum: 0
+      responses:
+        '200':
+          description: Оновлено
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomMember'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Не учасник кімнати }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { description: Optimistic lock conflict }
+
+  /api/v1/rooms/{roomId}/progress:
+    get:
+      tags: [rooms]
+      summary: Історія прогресу кімнати (для алгоритму темпу)
+      operationId: getRoomProgress
+      parameters:
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-f0-9]{24}$'
+        - name: since
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Історія
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProgressEntry'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT RS256, TTL 15 хв. Claims: sub, iss, aud, exp, iat, jti, role.
+        Заголовок: `Authorization: Bearer <token>`.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID v4, scope (userId, endpoint, key), TTL 24 год
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: Некоректні вхідні дані
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            validation:
+              value:
+                type: <https://api.social-reading.local/errors/validation>
+                title: Validation failed
+                status: 400
+                detail: Поле email має некоректний формат
+                instance: /api/v1/auth/login
+                errors:
+                  - field: email
+                    message: invalid format
+    Unauthorized:
+      description: Відсутній або невалідний токен
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: Ресурс не знайдено (або приховано політикою 404-для-чужих)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    TooManyRequests:
+      description: Перевищено ліміт запитів
+      headers:
+        Retry-After:
+          description: Секунд до наступної спроби
+          schema:
+            type: integer
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 Problem Details
+      required: [type, title, status]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer, minimum: 400, maximum: 599 }
+        detail: { type: string }
+        instance: { type: string }
+        correlationId: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              message: { type: string }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          pattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+        password:
+          type: string
+          minLength: 12
+          maxLength: 128
+        totpCode:
+          type: string
+          pattern: '^\d{6}$'
+          description: Обов'язково для ролі admin
+
+    LoginResponse:
+      type: object
+      required: [accessToken, tokenType, expiresIn, user]
+      properties:
+        accessToken:
+          type: string
+          description: JWT RS256
+        tokenType:
+          type: string
+          const: Bearer
+        expiresIn:
+          type: integer
+          const: 900
+          description: Секунд (15 хв)
+        user:
+          $ref: "#/components/schemas/UserPublic"
+
+    UserPublic:
+      type: object
+      required: [id, nickname, role]
+      properties:
+        id: { type: string, pattern: "^[a-f0-9]{24}$" }
+        nickname: { type: string, maxLength: 32 }
+        avatarUrl: { type: [string, "null"], format: uri }
+        role: { type: string, enum: [reader, admin] }
+
+    OcrJobAccepted:
+      type: object
+      required: [jobId, status]
+      properties:
+        jobId: { type: string, pattern: "^[a-f0-9]{24}$" }
+        status:
+          type: string
+          enum: [queued, processing]
+        createdAt: { type: string, format: date-time }
+
+    OcrJob:
+      type: object
+      required: [jobId, status, attempts, createdAt]
+      properties:
+        jobId: { type: string, pattern: "^[a-f0-9]{24}$" }
+        status:
+          type: string
+          enum: [queued, processing, done, failed, dlq]
+        resultText:
+          type: [string, "null"]
+          maxLength: 5000
+        attempts: { type: integer, minimum: 0, maximum: 4 }
+        lastError: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    PopularQuote:
+      type: object
+      required: [id, page, counter, masked]
+      properties:
+        id: { type: string, pattern: "^[a-f0-9]{24}$" }
+        page: { type: integer, minimum: 0 }
+        counter: { type: integer, minimum: 5 }
+        masked: { type: boolean }
+        text:
+          type: [string, "null"]
+          maxLength: 500
+          description: Відсутнє, якщо masked=true
+
+    PopularQuotesPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/PopularQuote"
+        nextCursor:
+          type: [string, "null"]
+        LibraryRecord:
+      type: object
+      required: [bookId, status, currentPage, pageCount, version]
+      properties:
+        bookId: { type: string, pattern: '^[a-f0-9]{24}$' }
+        status:
+          type: string
+          enum: [planned, reading, finished, dropped]
+        currentPage: { type: integer, minimum: 0 }
+        pageCount: { type: integer, minimum: 1 }
+        startedAt: { type: [string, 'null'], format: date-time }
+        finishedAt: { type: [string, 'null'], format: date-time }
+        version: { type: integer, minimum: 0 }
+
+    LibraryRecordUpdate:
+      type: object
+      required: [currentPage]
+      additionalProperties: false
+      properties:
+        currentPage: { type: integer, minimum: 0 }
+        status:
+          type: string
+          enum: [planned, reading, finished, dropped]
+
+    Room:
+      type: object
+      required: [id, ownerId, bookId, title, visibility, deadline, timezone, status]
+      properties:
+        id: { type: string, pattern: '^[a-f0-9]{24}$' }
+        ownerId: { type: string, pattern: '^[a-f0-9]{24}$' }
+        bookId: { type: string, pattern: '^[a-f0-9]{24}$' }
+        title: { type: string, maxLength: 128 }
+        visibility: { type: string, enum: [public, private] }
+        deadline: { type: string, format: date-time }
+        timezone: { type: string }
+        status: { type: string, enum: [active, archived] }
+
+    RoomMember:
+      type: object
+      required: [userId, role, currentPage, version]
+      properties:
+        userId: { type: string, pattern: '^[a-f0-9]{24}$' }
+        role: { type: string, enum: [admin, member] }
+        currentPage: { type: integer, minimum: 0 }
+        joinedAt: { type: string, format: date-time }
+        lastActiveAt: { type: string, format: date-time }
+        version: { type: integer, minimum: 0 }
+
+    ProgressEntry:
+      type: object
+      required: [userId, bookId, page, recordedAt, source]
+      properties:
+        userId: { type: string, pattern: '^[a-f0-9]{24}$' }
+        bookId: { type: string, pattern: '^[a-f0-9]{24}$' }
+        roomId: { type: [string, 'null'], pattern: '^[a-f0-9]{24}$' }
+        page: { type: integer, minimum: 0 }
+        recordedAt: { type: string, format: date-time }
+        source: { type: string, enum: [manual, ws, import] }
+
+    PopularQuote:
+      type: object
+      required: [id, page, counter, uniqueAuthors, published, masked]
+      properties:
+        id: { type: string, pattern: '^[a-f0-9]{24}$' }
+        page: { type: integer, minimum: 0 }
+        counter: { type: integer, minimum: 0 }
+        uniqueAuthors: { type: integer, minimum: 0 }
+        published: { type: boolean }
+        masked: { type: boolean }
+        text: { type: [string, 'null'], maxLength: 500 }
+
+    CreateQuoteRequest:
+      type: object
+      required: [bookId, text, page, visibility, contributeToStats]
+      additionalProperties: false
+      properties:
+        bookId: { type: string, pattern: '^[a-f0-9]{24}$' }
+        text: { type: string, minLength: 1, maxLength: 500 }
+        page: { type: integer, minimum: 0 }
+        visibility: { type: string, enum: [private, public] }
+        hasSpoiler: { type: boolean, default: false }
+        contributeToStats: { type: boolean, default: false }
